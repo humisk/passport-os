@@ -1226,7 +1226,11 @@ void home_task(void *arg) {
         }
 
         // The stop signal is latched even if stop arrived during a network request.
-        xSemaphoreTake(s_home_stop_signal, pdMS_TO_TICKS(1000));
+        // While the screen is off and phone upload is inactive, home_task has no
+        // UI or weather work; sleep 30 s and wake immediately on screen-on/stop.
+        const uint32_t wait_ms =
+            (!app_registry_screen_is_on() && !home_upload_active()) ? 30000 : 1000;
+        xSemaphoreTake(s_home_stop_signal, pdMS_TO_TICKS(wait_ms));
     }
 
     s_worker_running.store(false);
@@ -1478,6 +1482,12 @@ void home_on_key(uint8_t btn, app_btn_event_t event, uint16_t mv) {
 }
 
 }  // namespace
+
+void home_app_notify_wake(void) {
+    if (s_home_active.load() && s_home_stop_signal) {
+        xSemaphoreGive(s_home_stop_signal);
+    }
+}
 
 const passport_app_t g_home_app = {
     .id = APP_ID_HOME,

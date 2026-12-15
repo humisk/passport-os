@@ -224,6 +224,10 @@ bool pomodoro_control(pomodoro_action_t action, uint8_t phase,
 }
 
 void pomodoro_service_tick() {
+    // Fast-path when idle: avoid taking/releasing the LVGL lock every tick,
+    // which would otherwise wake taskLVGL while the screen is asleep.
+    if (s_clock.status != POMODORO_RUNNING && !s_notice &&
+        !s_clock.sound_pending && !s_clock.notice_pending) return;
     if (!bsp_lvgl_lock(30)) return;
     const uint64_t now = esp_timer_get_time();
     if (pomodoro_poll(&s_clock, now)) {

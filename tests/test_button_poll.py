@@ -55,9 +55,10 @@ int main() {
             // Measure from the physical release, including the real 3-sample
             // ADC debounce, rather than timing only the gesture class.
             const unsigned latency=emitted_at[1]-tap_end;
-            const unsigned debounce = lit ? 20 : 40;
+            const unsigned debounce = 20;
             const unsigned resolve = button == BSP_BTN_OK ? 180 : 0;
-            assert(emitted_at[0] >= tap_start + debounce && emitted_at[0] < tap_start + debounce + 20);
+            const unsigned max_detect = lit ? 20 : 60;
+            assert(emitted_at[0] >= tap_start + debounce && emitted_at[0] < tap_start + debounce + max_detect);
             assert(latency >= debounce + resolve && latency < debounce + resolve + 20);
         }
     }

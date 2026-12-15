@@ -18,6 +18,7 @@ static const char *TAG = "bsp_disp";
 static esp_lcd_panel_handle_t    s_panel;
 static esp_lcd_panel_io_handle_t s_io;
 static bool                      s_bl_ready;
+static bool                      s_bl_paused;
 static uint8_t                   s_requested_brightness = 100;
 static uint8_t                   s_master_brightness = 80;
 
@@ -194,6 +195,18 @@ void bsp_display_backlight(uint8_t percent) {
     s_requested_brightness = percent;
     percent = (uint8_t)(((uint16_t)percent * s_master_brightness) / 100U);
     if (!s_bl_ready) return;
+    if (percent == 0) {
+        ledc_stop(BSP_BL_LEDC_MODE, BSP_BL_LEDC_CHANNEL, 0);
+        if (!s_bl_paused) {
+            ledc_timer_pause(BSP_BL_LEDC_MODE, BSP_BL_LEDC_TIMER);
+            s_bl_paused = true;
+        }
+        return;
+    }
+    if (s_bl_paused) {
+        ledc_timer_resume(BSP_BL_LEDC_MODE, BSP_BL_LEDC_TIMER);
+        s_bl_paused = false;
+    }
     uint32_t max_duty = (1u << BSP_BL_LEDC_RES) - 1u;
     uint32_t duty = (max_duty * percent) / 100u;
     ledc_set_duty(BSP_BL_LEDC_MODE, BSP_BL_LEDC_CHANNEL, duty);

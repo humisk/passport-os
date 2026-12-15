@@ -11,6 +11,10 @@ extern "C" {
 
 extern const passport_app_t g_home_app;
 
+// Wake home_task immediately when the display turns back on so the clock
+// refreshes without waiting for the screen-off sleep interval.
+void home_app_notify_wake(void);
+
 #ifdef __cplusplus
 }
 #endif

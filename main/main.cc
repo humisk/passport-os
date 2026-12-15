@@ -8,7 +8,9 @@
 #include "launcher/settings.h"
 #include "launcher/wifi_setup.h"
 #include "launcher/power.h"
+#include "apps/home/app_home.h"
 #include "apps/home/home_profile.h"
+#include "apps/home/home_upload.h"
 #include "wifi_manager.h"
 #include "ssid_manager.h"
 #include "bsp_battery.h"
@@ -55,19 +57,56 @@ struct KeyMessage {
 
 static constexpr uint8_t kSerialCommand = 0xff;
 static constexpr uint8_t kCompanionWake = 0xfd;
+static constexpr uint8_t kWifiSleepCommand = 0xfc;
 static std::atomic<bool> s_companion_wake_queued{false};
+static std::atomic<bool> s_wifi_suspended{false};
 // Power requests run on the input task: its stack fits LVGL and Wi-Fi teardown.
 static constexpr uint8_t kPowerCommand = 0xfe;
 static void handle_serial_command(int c);
+
+static bool can_suspend_wifi_for_sleep() {
+    return app_registry_background_idle() &&
+           !home_upload_active() &&
+           !WifiManager::GetInstance().IsConfigMode() &&
+           !SsidManager::GetInstance().GetSsidList().empty();
+}
+
+static void resume_wifi_from_sleep() {
+    if (!s_wifi_suspended.exchange(false)) return;
+    if (!WifiManager::GetInstance().IsConfigMode() &&
+        !SsidManager::GetInstance().GetSsidList().empty()) {
+        ESP_LOGI(TAG, "Screen woken: resuming Wi-Fi station");
+        WifiManager::GetInstance().StartStation();
+    }
+}
+
+static void handle_wifi_sleep_command(uint16_t resume) {
+    if (resume) {
+        resume_wifi_from_sleep();
+        return;
+    }
+    if (s_wifi_suspended.load() || !can_suspend_wifi_for_sleep()) return;
+    ESP_LOGI(TAG, "Screen off & idle: stopping Wi-Fi station to save power");
+    WifiManager::GetInstance().StopStation();
+    s_wifi_suspended.store(true);
+}
+
 static void dispatch_input_message(const KeyMessage &msg) {
     if (msg.button == kSerialCommand) handle_serial_command(msg.mv);
     else if (msg.button == kPowerCommand) power_hold(static_cast<uint8_t>(msg.mv));
+    else if (msg.button == kWifiSleepCommand) handle_wifi_sleep_command(msg.mv);
     else {
+        const bool was_screen_on = app_registry_screen_is_on();
+        app_registry_dispatch_key(msg.button, msg.event, msg.mv);
+        if (!was_screen_on && app_registry_screen_is_on()) {
+            home_app_notify_wake();
+            resume_wifi_from_sleep();
+        }
         // Phone hotspot just switched on? Any key while offline rescans now.
-        if (msg.event == BTN_EVT_PRESS && !WifiManager::GetInstance().IsConnected()) {
+        if (msg.event == BTN_EVT_PRESS && !s_wifi_suspended.load() &&
+            !WifiManager::GetInstance().IsConnected()) {
             WifiManager::GetInstance().ScanNow();
         }
-        app_registry_dispatch_key(msg.button, msg.event, msg.mv);
     }
 }
 
@@ -218,10 +257,17 @@ static void button_task(void *arg) {
 
         ok_gesture.poll(esp_timer_get_time(), app_registry_get_active(), emit);
 
-        // Confirm a new edge sooner while interacting. Stable keys, idle
-        // sampling and wake-up presses keep the regular 20 ms cadence.
-        const bool confirming_edge = candidate != stable && app_registry_screen_is_on();
-        vTaskDelay(pdMS_TO_TICKS(confirming_edge ? 10 : 20));
+        // Confirm a new edge sooner while interacting. When the screen is off
+        // and no key/gesture is active, stretch the idle poll interval to 60 ms
+        // so ESP32-C3 stays in light sleep 3x longer between ADC checks, while
+        // snapping to 10 ms on the first detected edge for instant short-press wake.
+        const bool screen_on = app_registry_screen_is_on();
+        const bool confirming_edge = candidate != stable;
+        const bool key_busy = confirming_edge || stable >= 0 || ok_gesture.active();
+        const uint32_t delay_ms = screen_on
+            ? (confirming_edge ? 10 : 20)
+            : (key_busy ? 10 : 60);
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
     }
 }
 
@@ -238,7 +284,7 @@ static void input_task(void *arg) {
                           (app_registry_get_active() == APP_ID_XIAOZHI && !app_registry_background_idle());
         const bool prompt = fast || !app_registry_background_idle() || reminders::alarm_active();
         const bool received = xQueueReceive(s_key_queue, &msg,
-                                            pdMS_TO_TICKS(fast ? 20 : prompt ? 100 : 500)) == pdTRUE;
+                                            pdMS_TO_TICKS(fast ? 20 : prompt ? 100 : 2000)) == pdTRUE;
         const bool network_wake = received && msg.button == kCompanionWake;
         if (received && !network_wake) {
             dispatch_input_message(msg);
@@ -254,13 +300,19 @@ static void input_task(void *arg) {
 
 static void system_monitor_task(void *arg) {
     (void)arg;
-    unsigned battery_tick = 0;
+    unsigned battery_elapsed_s = 0;
+    unsigned wifi_idle_s = 0;
     bool scan_idle_applied = false;
+    bool prev_screen_on = app_registry_screen_is_on();
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        const bool deep_idle = app_registry_background_idle() && s_wifi_suspended.load();
+        const unsigned step_s = deep_idle ? 5 : 1;
+        vTaskDelay(pdMS_TO_TICKS(step_s * 1000));
         bsp_memory_sample();
-        if (++battery_tick >= 10) {
-            battery_tick = 0;
+        battery_elapsed_s += step_s;
+        const unsigned battery_period_s = app_registry_screen_is_on() ? 10 : 60;
+        if (battery_elapsed_s >= battery_period_s) {
+            battery_elapsed_s = 0;
             bsp_battery_poll();
             if (power_battery_tick()) key_post_wait({kPowerCommand, BTN_EVT_CLICK, 3});
         }
@@ -275,7 +327,31 @@ static void system_monitor_task(void *arg) {
         app_registry_tick();
         pomodoro_service_tick();
         nvs_mirror_tick();
-        if (app_registry_get_active() == APP_ID_LAUNCHER && app_registry_screen_is_on()) {
+
+        const bool screen_on = app_registry_screen_is_on();
+        if (screen_on && !prev_screen_on) {
+            home_app_notify_wake();
+        }
+        prev_screen_on = screen_on;
+
+        // Suspend Wi-Fi shortly after entering screen-off idle; resume immediately
+        // if an alarm, notice, or key wakes the device.
+        if (can_suspend_wifi_for_sleep()) {
+            if (!s_wifi_suspended.load()) {
+                wifi_idle_s += step_s;
+                if (wifi_idle_s >= 2) {
+                    wifi_idle_s = 0;
+                    key_post({kWifiSleepCommand, BTN_EVT_CLICK, 0});
+                }
+            }
+        } else {
+            wifi_idle_s = 0;
+            if (s_wifi_suspended.load()) {
+                key_post({kWifiSleepCommand, BTN_EVT_CLICK, 1});
+            }
+        }
+
+        if (app_registry_get_active() == APP_ID_LAUNCHER && screen_on) {
             bsp_lvgl_lock(-1);
             if (app_registry_screen_is_on()) launcher_ui_update_status();
             bsp_lvgl_unlock();
@@ -390,7 +466,7 @@ static void serial_cmd_task(void *arg) {
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
-        if (companion_api_wait_readable(app_registry_background_idle() ? 250 : 50)) {
+        if (companion_api_wait_readable(app_registry_background_idle() ? 2000 : 50)) {
             KeyMessage wake = {kCompanionWake, BTN_EVT_CLICK, 0};
             s_companion_wake_queued.store(true);
             if (xQueueSend(s_key_queue, &wake, 0) != pdTRUE) s_companion_wake_queued.store(false);
@@ -423,10 +499,10 @@ extern "C" void app_main(void) {
     }
 
     ESP_LOGI(TAG, "=== FoloToy AI Passport OS Starting ===");
-    const esp_pm_config_t pm_config = { .max_freq_mhz = 160, .min_freq_mhz = 40,
+    const esp_pm_config_t pm_config = { .max_freq_mhz = 160, .min_freq_mhz = 10,
                                         .light_sleep_enable = true };
     ESP_ERROR_CHECK(esp_pm_configure(&pm_config));
-    ESP_LOGI(TAG, "Power management: DFS 40-160MHz, automatic light sleep enabled");
+    ESP_LOGI(TAG, "Power management: DFS 10-160MHz, automatic light sleep enabled");
 
     // 1. NVS 初始化
     esp_err_t ret = nvs_flash_init();

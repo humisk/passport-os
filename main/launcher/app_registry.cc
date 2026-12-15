@@ -792,15 +792,20 @@ void app_registry_request_wake(void) {
 }
 
 void app_registry_tick(void) {
-    if (bsp_lvgl_lock(50)) {
-        if (!s_building_target.load() && s_handoff_screen && lv_screen_active() != s_handoff_screen) {
-            lv_obj_delete(s_handoff_screen);
-            s_handoff_screen = nullptr;
-            resume_target_refresh(lv_display_get_default());
+    // Avoid acquiring/releasing the LVGL lock (which wakes taskLVGL) when the
+    // display is already asleep and neither a wake nor handoff cleanup is due.
+    const bool screen_on = s_screen_on.load(std::memory_order_acquire);
+    if (screen_on || s_wake_requested.load(std::memory_order_acquire) || s_handoff_screen) {
+        if (bsp_lvgl_lock(50)) {
+            if (!s_building_target.load() && s_handoff_screen && lv_screen_active() != s_handoff_screen) {
+                lv_obj_delete(s_handoff_screen);
+                s_handoff_screen = nullptr;
+                resume_target_refresh(lv_display_get_default());
+            }
+            if (s_wake_requested.exchange(false) && !app_registry_wake_for_notice())
+                s_wake_requested.store(true);
+            bsp_lvgl_unlock();
         }
-        if (s_wake_requested.exchange(false) && !app_registry_wake_for_notice())
-            s_wake_requested.store(true);
-        bsp_lvgl_unlock();
     }
 
     const uint16_t timeout = s_screen_timeout_seconds.load(std::memory_order_acquire);
