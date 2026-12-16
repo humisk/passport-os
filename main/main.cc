@@ -17,6 +17,8 @@
 #include "launcher/battery_guard.h"
 #include "nvs_mirror.h"
 #include "esp_pm.h"
+#include "esp_sleep.h"
+#include "driver/usb_serial_jtag.h"
 #include "bsp_button.h"
 #include "bsp_display.h"
 #include "bsp_pins.h"
@@ -111,6 +113,7 @@ static void dispatch_input_message(const KeyMessage &msg) {
 }
 
 static QueueHandle_t s_key_queue = nullptr;
+static TaskHandle_t s_button_task_handle = nullptr;
 // These tasks live for the entire boot. Static storage keeps their stacks out
 // of holes left by the first Home/setup screen: late heap allocation pinned
 // those holes and prevented Xiaozhi from obtaining a contiguous decoder block.
@@ -144,6 +147,63 @@ static void key_post(const KeyMessage &msg) {
 static void key_post_wait(const KeyMessage &msg) {
     if (xQueueSend(s_key_queue, &msg, pdMS_TO_TICKS(200)) != pdTRUE) {
         ESP_LOGW(TAG, "key queue busy: dropped btn=%u evt=%u", msg.button, (unsigned)msg.event);
+    }
+}
+
+static void enter_forced_light_sleep(unsigned &timer_wakes) {
+    // Configure shared button node (GPIO0, external 10k pull-up) as low-level
+    // light-sleep wake source. UP (0V), DOWN (~0.3V) and OK (~0.6V) all pull
+    // below ESP32-C3 V_IL (~0.825V), waking the chip in <1 ms on a short press.
+    constexpr gpio_num_t kWakePin = GPIO_NUM_0;
+    const gpio_config_t wake_cfg = {
+        .pin_bit_mask = 1ULL << kWakePin,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&wake_cfg);
+    if (gpio_get_level(kWakePin) == 0) return;  // Button already pressed.
+
+    gpio_wakeup_enable(kWakePin, GPIO_INTR_LOW_LEVEL);
+    esp_sleep_enable_gpio_wakeup();
+    // Periodic 30 s wake keeps reminders, pomodoro and battery guard alive
+    // while keeping average active duty cycle below 0.02%.
+    esp_sleep_enable_timer_wakeup(30ULL * 1000000ULL);
+    gpio_hold_en((gpio_num_t)BSP_LCD_BL);
+
+    esp_light_sleep_start();
+
+    gpio_hold_dis((gpio_num_t)BSP_LCD_BL);
+    gpio_wakeup_disable(kWakePin);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+
+    const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    if (cause == ESP_SLEEP_WAKEUP_GPIO) {
+        timer_wakes = 0;
+#if INCLUDE_xTaskAbortDelay
+        if (s_button_task_handle) xTaskAbortDelay(s_button_task_handle);
+#endif
+        KeyMessage wake_msg;
+        if (xQueueReceive(s_key_queue, &wake_msg, pdMS_TO_TICKS(150)) == pdTRUE) {
+            if (wake_msg.button != kCompanionWake) dispatch_input_message(wake_msg);
+            else s_companion_wake_queued.store(false);
+        } else if (!app_registry_screen_is_on()) {
+            // Very brief tap ended before 3-sample ADC debounce: still wake screen.
+            if (bsp_lvgl_lock(200)) {
+                app_registry_wake_for_notice();
+                bsp_lvgl_unlock();
+            }
+            home_app_notify_wake();
+            resume_wifi_from_sleep();
+        }
+    } else if (cause == ESP_SLEEP_WAKEUP_TIMER) {
+        if (++timer_wakes >= 2) {
+            timer_wakes = 0;
+            bsp_battery_poll();
+            if (power_battery_tick()) power_hold(3);
+        }
+        pomodoro_service_tick();
     }
 }
 
@@ -274,11 +334,36 @@ static void button_task(void *arg) {
 static void input_task(void *arg) {
     (void)arg;
     KeyMessage msg;
+    unsigned sleep_timer_wakes = 0;
     while (true) {
+        // When screen is off, Wi-Fi is stopped, and device is running on battery
+        // (USB disconnected), force hardware light sleep instead of relying on
+        // tickless idle, which peripheral drivers or 60 ms button polling can block.
+        if (s_wifi_suspended.load() &&
+            can_suspend_wifi_for_sleep() &&
+            !usb_serial_jtag_is_connected() &&
+            !reminders::alarm_active() &&
+            !boot_chime_busy() &&
+            !app_registry_switch_pending() &&
+            !device_control::pending() &&
+            uxQueueMessagesWaiting(s_key_queue) == 0) {
+            enter_forced_light_sleep(sleep_timer_wakes);
+            device_control::poll();
+            app_registry_process_pending_switch();
+            reminders::poll();
+            settings_tick();
+            if (app_registry_screen_is_on() || !can_suspend_wifi_for_sleep()) {
+                home_app_notify_wake();
+                resume_wifi_from_sleep();
+            }
+            continue;
+        }
+        sleep_timer_wakes = 0;
+
         // Keys and serial commands arrive through the queue and wake this task at
         // once. The timeout only paces the polls below: use 20 ms while Xiaozhi or
         // a voice/cooperative switch is active so MCP handovers do not wait on a
-        // 100 ms tick, 100 ms for normal foreground, and 500 ms while asleep/idle.
+        // 100 ms tick, 100 ms for normal foreground, and 2000 ms while asleep/idle.
         const bool fast = app_registry_switch_pending() || device_control::pending() ||
                           bg_mic_active() ||
                           (app_registry_get_active() == APP_ID_XIAOZHI && !app_registry_background_idle());
@@ -597,7 +682,7 @@ extern "C" void app_main(void) {
     //    decoder_info(文件源)在栈上放 4KB 工作缓冲(lv_tjpgd.c:110),
     //    3584/4096 栈实测爆栈(Stack protection fault,2026-09-13)。
     s_key_queue = xQueueCreateStatic(16, sizeof(KeyMessage), s_key_queue_storage, &s_key_queue_control);
-    xTaskCreateStatic(button_task, "btn_poll", sizeof(s_button_stack), NULL, 6,
+    s_button_task_handle = xTaskCreateStatic(button_task, "btn_poll", sizeof(s_button_stack), NULL, 6,
                       s_button_stack, &s_system_tasks[0]);
     xTaskCreateStatic(input_task, "input_disp", sizeof(s_input_stack), NULL, 5,
                       s_input_stack, &s_system_tasks[1]);
